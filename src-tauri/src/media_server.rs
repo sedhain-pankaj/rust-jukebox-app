@@ -332,10 +332,15 @@ fn handle_request(mut stream: TcpStream, roots: &[PathBuf]) -> std::io::Result<(
         return respond_simple(&mut stream, "200 OK", "text/plain", b"jukebox-media-server");
     }
 
+    // URL paths always start with '/'. On Windows the music path is a drive
+    // path ("C:/..."), so the leading slash must be stripped before handing
+    // it to the filesystem ("/C:/..." is not a valid Windows path).
+    let file_path = strip_url_root(&decoded);
+
     // Resolve + security check (root containment) in one step; repeat
     // requests (seek bursts) take the one-stat cache path — see
     // resolve_file/FILE_CACHE.
-    let (file, len, mime) = match resolve_file(&decoded, roots) {
+    let (file, len, mime) = match resolve_file(file_path, roots) {
         Ok(v) => v,
         Err(ResolveError::NotFound) => {
             return respond_simple(&mut stream, "404 Not Found", "text/plain", b"file not found");
@@ -464,6 +469,24 @@ fn is_within(file: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| file == *root || file.starts_with(root))
 }
 
+/// Convert a decoded URL path to a filesystem path. On Windows, a
+/// drive-letter URL path ("/C:/Users/...") loses its leading slash so it
+/// resolves as "C:/Users/..."; Unix paths keep their leading slash.
+fn strip_url_root(decoded: &str) -> &str {
+    #[cfg(windows)]
+    {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return &decoded[1..];
+        }
+    }
+    decoded
+}
+
 /// Decode %XX sequences (what the frontend's encodeURI() produces).
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
@@ -573,8 +596,7 @@ mod tests {
 
         // Port 0 = OS assigns a free port.
         let port = start(&root, &[0]).expect("start media server");
-        // file_path starts with '/', so no extra slash needed.
-        let url_path = percent_encode_path(&file_path.to_string_lossy());
+        let url_path = url_path_for(&file_path.to_string_lossy());
 
         // 200 — full file
         let full = http_get(port, &format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", url_path));
@@ -605,11 +627,12 @@ mod tests {
         assert!(bad.starts_with("HTTP/1.1 416"), "expected 416, got: {}", &bad[..20]);
 
         // 404 — missing file INSIDE the allowed root
+        let missing_path = root.join("nope.mp4");
         let missing = http_get(
             port,
             &format!(
-                "GET /{}nope.mp4 HTTP/1.1\r\nHost: x\r\n\r\n",
-                percent_encode_path(&root.to_string_lossy())
+                "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
+                url_path_for(&missing_path.to_string_lossy())
             ),
         );
         assert!(missing.starts_with("HTTP/1.1 404"), "expected 404, got: {}", &missing[..20]);
@@ -634,7 +657,7 @@ mod tests {
             port,
             &format!(
                 "GET {} HTTP/1.1\r\nHost: x\r\n\r\n",
-                percent_encode_path(&outside.to_string_lossy())
+                url_path_for(&outside.to_string_lossy())
             ),
         );
         assert!(forbidden.starts_with("HTTP/1.1 403"), "expected 403, got: {}", &forbidden[..20]);
@@ -660,7 +683,7 @@ mod tests {
         std::fs::write(&file_path, &content_v1).unwrap();
 
         let port = start(&root, &[0]).expect("start media server");
-        let url_path = percent_encode_path(&file_path.to_string_lossy());
+        let url_path = url_path_for(&file_path.to_string_lossy());
         let get = || http_get(port, &format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", url_path));
 
         // First request — full resolve, populates the cache.
@@ -693,6 +716,17 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// URL path for a filesystem path: always starts with '/', mirroring
+    /// mediaUrl() in ui/JS/config.js (Windows drive paths need the slash).
+    fn url_path_for(p: &str) -> String {
+        let encoded = percent_encode_path(p);
+        if encoded.starts_with('/') {
+            encoded
+        } else {
+            format!("/{}", encoded)
+        }
     }
 
     /// Minimal URL path encoder for tests (mirrors the frontend's encodeURI

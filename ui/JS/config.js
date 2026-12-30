@@ -66,5 +66,12 @@ function mediaBaseReady() {
 }
 
 function mediaUrl(absolutePath) {
-  return MEDIA_SERVER_BASE + encodeURI(absolutePath);
+  // A URL path after the port must start with '/'. Linux absolute paths
+  // already do ("/home/..."), but Windows drive paths don't ("C:/..."),
+  // so prepend the slash there — otherwise the port parses as "1424C:".
+  var path = encodeURI(absolutePath);
+  if (path.charAt(0) !== "/") {
+    path = "/" + path;
+  }
+  return MEDIA_SERVER_BASE + path;
 }
